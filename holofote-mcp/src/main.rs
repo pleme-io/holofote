@@ -1,6 +1,6 @@
 //! holofote-mcp — the observe-only Splunk MCP server, on stdio.
 //!
-//! Three tools over one target or several (each its own host, TLS posture
+//! Four tools over one target or several (each its own host, TLS posture
 //! and credential, addressed by label), and every answer is one of kotae's
 //! four outcomes. This binary owns the **wire** and nothing else:
 //! argv, the transport, the runtime, the MCP framing. Every decision about
@@ -39,8 +39,8 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use clap::Parser;
-use holofote::client::{IndexList, SearchHits, WhoAmI};
+use clap::{Parser, ValueEnum};
+use holofote::client::{FiredAlertList, IndexList, SearchHits, WhoAmI};
 use holofote::outcome::{Failure, Refusal};
 use holofote::tls::TlsPostureError;
 use holofote::transport::{ReqwestTransport, Transport};
@@ -57,9 +57,10 @@ use serde_json::Value;
 
 /// The instructions every client receives — the four outcomes, and the one
 /// reading an agent most often gets wrong.
-const INSTRUCTIONS: &str = "holofote — an observe-only Splunk client. Three tools: `splunk_whoami` (the cheap \
+const INSTRUCTIONS: &str = "holofote — an observe-only Splunk client. Four tools: `splunk_whoami` (the cheap \
 reachability + credential probe: version, build, roles, TLS posture, which results route the \
-server version selects), `splunk_indexes` (the indexes this credential can see), and \
+server version selects), `splunk_indexes` (the indexes this credential can see), `splunk_fired_alerts` (the triggered \
+alerts that have not expired), and \
 `splunk_search` (one bounded search: an index, typed terms, a REQUIRED earliest bound, a \
 REQUIRED result limit). There is no tool that writes; the client has no mutating method. \
 Every answer carries an `outcome` discriminant and it is one of exactly four: `found` (here it \
@@ -164,7 +165,34 @@ struct Cli {
     /// unknown key is refused, a partial file folds onto the prescribed tier.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_enum,
+        value_name = "TOOL",
+        help = "Answer one tool call on stdout as JSON and exit, instead of serving MCP. Exit 0 means found or empty, 3 means refused or blind"
+    )]
+    ask: Option<Ask>,
+
+    #[arg(
+        long,
+        value_name = "JSON",
+        requires = "ask",
+        default_value = "{}",
+        help = "The arguments of --ask, the same object the MCP tool takes"
+    )]
+    with: Value,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Ask {
+    Whoami,
+    Indexes,
+    FiredAlerts,
+    Search,
+}
+
+const NO_ANSWER_ABOUT_THE_WORLD: u8 = 3;
 
 /// Why the server could not start. Each arm is one argv-level fact.
 #[derive(Debug, thiserror::Error)]
@@ -462,6 +490,18 @@ struct IndexesInput {
     limit: Option<u32>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FiredAlertsInput {
+    #[serde(default)]
+    #[schemars(description = TARGET_DESCRIPTION)]
+    target: Option<String>,
+    #[serde(default)]
+    #[schemars(
+        description = "How many triggered alerts to list. Clamped into 1..=maxResults, which is also the default."
+    )]
+    limit: Option<u32>,
+}
+
 /// One search term. With `field` it is a fielded comparison; without, a
 /// free-text phrase. The value is always quoted by the renderer, so a `|`
 /// or a quote inside it is a literal, never a pipeline stage.
@@ -637,6 +677,27 @@ impl HolofoteMcp {
     ) -> Result<&SplunkClient<Arc<dyn Transport>>, CallToolResult> {
         self.targets.resolve(target).map_err(refused)
     }
+
+    async fn ask(&self, ask: Ask, with: Value) -> Result<CallToolResult, serde_json::Error> {
+        Ok(match ask {
+            Ask::Whoami => {
+                self.splunk_whoami(Parameters(serde_json::from_value(with)?))
+                    .await
+            }
+            Ask::Indexes => {
+                self.splunk_indexes(Parameters(serde_json::from_value(with)?))
+                    .await
+            }
+            Ask::FiredAlerts => {
+                self.splunk_fired_alerts(Parameters(serde_json::from_value(with)?))
+                    .await
+            }
+            Ask::Search => {
+                self.splunk_search(Parameters(serde_json::from_value(with)?))
+                    .await
+            }
+        })
+    }
 }
 
 #[tool_router]
@@ -661,6 +722,19 @@ impl HolofoteMcp {
     async fn splunk_indexes(&self, Parameters(input): Parameters<IndexesInput>) -> CallToolResult {
         match self.pick(input.target.as_deref()) {
             Ok(client) => answer::<IndexList>(client.indexes(input.limit).await),
+            Err(refusal) => refusal,
+        }
+    }
+
+    #[tool(
+        description = "List the triggered alerts of this Splunk host that have not expired: the saved search's name, severity (1 debug, 2 info, 3 warn, 4 error, 5 severe, 6 fatal), when it fired in Unix seconds, how many results tripped it, and the search job behind it. `empty` means the host answered and no triggered alert is listed for this role."
+    )]
+    async fn splunk_fired_alerts(
+        &self,
+        Parameters(input): Parameters<FiredAlertsInput>,
+    ) -> CallToolResult {
+        match self.pick(input.target.as_deref()) {
+            Ok(client) => answer::<FiredAlertList>(client.fired_alerts(input.limit).await),
             Err(refusal) => refusal,
         }
     }
@@ -738,6 +812,31 @@ fn serve(server: HolofoteMcp) -> Result<(), ServeError> {
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+enum AskError {
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("--with is not what this tool takes: {0}")]
+    Arguments(#[from] serde_json::Error),
+}
+
+fn answer_once(server: &HolofoteMcp, ask: Ask, with: Value) -> Result<ExitCode, AskError> {
+    use std::io::Write as _;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = rt.block_on(server.ask(ask, with))?;
+    let mut out = std::io::stdout().lock();
+    for text in result.content.iter().filter_map(|c| c.as_text()) {
+        writeln!(out, "{}", text.text)?;
+    }
+    Ok(if result.is_error == Some(true) {
+        ExitCode::from(NO_ANSWER_ABOUT_THE_WORLD)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing();
@@ -750,6 +849,15 @@ fn main() -> ExitCode {
     };
     for endpoint in cli.endpoints() {
         endpoint.announce();
+    }
+    if let Some(ask) = cli.ask {
+        return match answer_once(&server, ask, cli.with) {
+            Ok(code) => code,
+            Err(e) => {
+                tracing::error!(error = %e, "the question could not be put");
+                ExitCode::from(2)
+            }
+        };
     }
     match serve(server) {
         Ok(()) => ExitCode::SUCCESS,
@@ -1036,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn the_server_advertises_exactly_the_three_observe_tools() {
+    fn the_server_advertises_exactly_the_four_observe_tools() {
         let router = HolofoteMcp::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -1044,7 +1152,15 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
         names.sort();
-        assert_eq!(names, ["splunk_indexes", "splunk_search", "splunk_whoami"]);
+        assert_eq!(
+            names,
+            [
+                "splunk_fired_alerts",
+                "splunk_indexes",
+                "splunk_search",
+                "splunk_whoami"
+            ]
+        );
         let search = router.get("splunk_search").expect("registered");
         let schema = serde_json::to_value(&search.input_schema).expect("schema");
         let required: Vec<&str> = schema["required"]
@@ -1167,6 +1283,52 @@ mod tests {
             .await;
         assert_eq!(result.is_error, Some(false), "empty is a finding");
         assert_eq!(text_of(&result)["outcome"], "empty");
+    }
+
+    #[tokio::test]
+    async fn one_question_is_answered_as_the_tool_answers_it_and_a_wrong_argument_is_named() {
+        let tok = token_file("t0k");
+        let mock = MockTransport::new().reply_json(
+            &Route::FiredAlerts,
+            vec![(
+                200,
+                json!({ "entry": [
+                    { "name": "a", "content": { "savedsearch_name": "errors high", "severity": 5, "trigger_time": 1_798_718_400_u64 } }
+                ], "paging": { "total": 1 } }),
+            )],
+        );
+        let s = server(
+            mock,
+            Credential::Token {
+                token_file: tok.path().to_path_buf(),
+            },
+        );
+        let result = s
+            .ask(Ask::FiredAlerts, json!({ "limit": 5 }))
+            .await
+            .expect("legal arguments");
+        assert_eq!(result.is_error, Some(false));
+        let v = text_of(&result);
+        assert_eq!(v["outcome"], "found");
+        assert!(v.to_string().contains("errors high"), "{v}");
+        assert!(s.ask(Ask::Search, json!({ "index": 1 })).await.is_err());
+    }
+
+    #[test]
+    fn a_question_is_asked_only_with_ask() {
+        let cli = parse(&with(&[
+            "--ask",
+            "fired-alerts",
+            "--with",
+            r#"{"limit":3}"#,
+        ]))
+        .expect("ok");
+        assert_eq!(cli.ask, Some(Ask::FiredAlerts));
+        assert_eq!(cli.with, json!({ "limit": 3 }));
+        assert_eq!(parse(&BASE).expect("ok").ask, None);
+        assert!(parse(&with(&["--with", "{}"])).is_err());
+        assert!(parse(&with(&["--ask", "delete"])).is_err());
+        assert!(parse(&with(&["--ask", "search", "--with", "{"])).is_err());
     }
 
     #[test]
@@ -1398,7 +1560,7 @@ mod tests {
             .server()
             .expect("builds");
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 3, "still exactly three tools");
+        assert_eq!(tools.len(), 4, "still exactly four tools");
         for tool in &tools {
             assert!(
                 required_of(tool).contains(&"target".to_owned()),

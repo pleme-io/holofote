@@ -1,6 +1,6 @@
 //! The observe-only Splunk client.
 //!
-//! Three questions, one transport, one credential. Every public method
+//! Four questions, one transport, one credential. Every public method
 //! returns an [`Outcome`] — never a bare `Result` — because the caller is an
 //! agent and the four arms are the whole payload. Internally each method is
 //! a `Result<_, Failure>` so the `?` operator carries a typed [`Blindness`]
@@ -116,6 +116,26 @@ pub struct IndexList {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FiredAlert {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_time: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub triggered_alerts: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FiredAlertList {
+    pub alerts: Vec<FiredAlert>,
+    pub total: u64,
+    pub truncated: bool,
+}
+
 /// `splunk_search`'s found payload.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SearchHits {
@@ -214,6 +234,20 @@ struct IndexContent {
     min_time: Option<String>,
     #[serde(rename = "maxTime", default)]
     max_time: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FiredAlertContent {
+    #[serde(default)]
+    savedsearch_name: Option<String>,
+    #[serde(default)]
+    severity: Option<Loose>,
+    #[serde(default)]
+    trigger_time: Option<Loose>,
+    #[serde(default)]
+    triggered_alerts: Option<Loose>,
+    #[serde(default)]
+    sid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -339,7 +373,7 @@ impl<T: Transport> SplunkClient<T> {
         &self.identity
     }
 
-    // ── the three questions ───────────────────────────────────────────
+    // ── the four questions ───────────────────────────────────────────
 
     /// Version, build, server name, and who the credential is.
     pub async fn whoami(&self) -> Outcome<WhoAmI> {
@@ -410,6 +444,47 @@ impl<T: Transport> SplunkClient<T> {
         let total = total_hint.unwrap_or(returned);
         Ok(IndexList {
             indexes,
+            total,
+            truncated: total > returned,
+        })
+    }
+
+    pub async fn fired_alerts(&self, limit: Option<u32>) -> Outcome<FiredAlertList> {
+        match self.fired_alerts_inner(limit).await {
+            Ok(list) if list.alerts.is_empty() => {
+                let mut of = String::new();
+                let _ = write!(of, "triggered alerts on {}", self.identity.host);
+                Outcome::Empty { of }
+            }
+            Ok(list) => Outcome::Found(list),
+            Err(f) => f.into(),
+        }
+    }
+
+    async fn fired_alerts_inner(&self, limit: Option<u32>) -> Result<FiredAlertList, Failure> {
+        let count = limit
+            .unwrap_or(self.config.max_results)
+            .clamp(1, self.config.max_results.max(1));
+        let resp = self
+            .call(json_query(Route::FiredAlerts).query("count", count))
+            .await?;
+        let feed: Feed<FiredAlertContent> = self.parse(&Route::FiredAlerts, &resp.body)?;
+        let total_hint = feed.paging.as_ref().map(|p| p.total);
+        let alerts: Vec<FiredAlert> = feed
+            .entry
+            .into_iter()
+            .map(|e| FiredAlert {
+                name: e.content.savedsearch_name.unwrap_or(e.name),
+                severity: e.content.severity.as_ref().and_then(Loose::as_u64),
+                trigger_time: e.content.trigger_time.as_ref().and_then(Loose::as_u64),
+                triggered_alerts: e.content.triggered_alerts.as_ref().and_then(Loose::as_u64),
+                sid: e.content.sid,
+            })
+            .collect();
+        let returned = u64::try_from(alerts.len()).unwrap_or(u64::MAX);
+        let total = total_hint.unwrap_or(returned);
+        Ok(FiredAlertList {
+            alerts,
             total,
             truncated: total > returned,
         })
@@ -1498,6 +1573,45 @@ mod tests {
             vec!["at most 1 terms in one search (maxTerms)".to_owned()]
         );
         assert!(c.transport.calls().is_empty());
+    }
+
+    // ── fired alerts ──────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_fired_alert_reads_the_same_with_text_or_number_counters_and_none_is_empty() {
+        let files = password_files("observer", "s3cret");
+        let mock = MockTransport::new()
+            .reply_json(&Route::Login, vec![login_ok("K")])
+            .reply_json(
+                &Route::FiredAlerts,
+                vec![
+                    (
+                        200,
+                        json!({ "entry": [
+                            { "name": "scheduler__a", "content": { "savedsearch_name": "errors high", "severity": 5, "trigger_time": 1_798_718_400_u64, "triggered_alerts": "3", "sid": "s1" } },
+                            { "name": "scheduler__b", "content": { "severity": "3", "trigger_time": "1798718401" } }
+                        ], "paging": { "total": 9, "perPage": 2, "offset": 0 } }),
+                    ),
+                    (200, json!({ "entry": [], "paging": { "total": 0 } })),
+                ],
+            );
+        let c = client(mock, files.credential, fast_config());
+
+        let list = found(c.fired_alerts(Some(2)).await);
+        assert_eq!(list.total, 9);
+        assert!(list.truncated);
+        assert_eq!(list.alerts[0].name, "errors high");
+        assert_eq!(list.alerts[0].severity, Some(5));
+        assert_eq!(list.alerts[0].trigger_time, Some(1_798_718_400));
+        assert_eq!(list.alerts[0].triggered_alerts, Some(3));
+        assert_eq!(list.alerts[1].name, "scheduler__b");
+        assert_eq!(list.alerts[1].severity, Some(3));
+        assert_eq!(list.alerts[1].trigger_time, Some(1_798_718_401));
+        assert_eq!(
+            query_value(&c.transport.calls_to(&Route::FiredAlerts)[0], "count"),
+            Some("2")
+        );
+        assert!(empty(c.fired_alerts(None).await).contains("triggered alerts"));
     }
 
     // ── indexes ───────────────────────────────────────────────────────

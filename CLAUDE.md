@@ -10,8 +10,8 @@ skip-magma: pure-binary-no-cluster-runtime
 skip-continuous-convergence: pure-binary-no-cluster-runtime
 skip-platform-mediated: pure-binary-no-cluster-runtime
 
-One-sentence purpose: ask a Splunk host three observe-only questions — who am I,
-which indexes can I see, run one bounded search — and answer each with one of
+One-sentence purpose: ask a Splunk host four observe-only questions — who am I,
+which indexes can I see, which alerts have fired, run one bounded search — and answer each with one of
 kotae's four outcomes, so a host behind a down VPN is never read as an empty index.
 One process can serve several hosts (`--target`, repeated), each addressed by label.
 
@@ -99,7 +99,7 @@ either (no host counts, no measured fleet versions).
   or serde.
 - **A target is addressed by label, and a bad address is `refused`.** With
   `--target`, `Refusal::UnknownTarget` / `TargetRequired` carry every label as
-  `legal`; the schema marks `target` required on all three tools, and the
+  `legal`; the schema marks `target` required on all four tools, and the
   instructions name the labels once. The single-target form (`--host`/`--label`)
   is unchanged on the wire: its schemas carry no `target` (stripped at
   construction), and a `target` sent anyway must equal the one label.

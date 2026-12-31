@@ -124,6 +124,7 @@ pub enum Route {
     CurrentContext,
     /// `GET /services/data/indexes` — the indexes this role can see.
     Indexes,
+    FiredAlerts,
     /// `POST /services/search/jobs` — dispatch a search job.
     JobCreate,
     /// `GET /services/search/jobs/{sid}` — the job's dispatch state.
@@ -172,6 +173,7 @@ impl Route {
             | Self::ServerInfo
             | Self::CurrentContext
             | Self::Indexes
+            | Self::FiredAlerts
             | Self::JobCreate => Absence::NotManagementApi,
         }
     }
@@ -185,6 +187,7 @@ impl Route {
             Self::ServerInfo
             | Self::CurrentContext
             | Self::Indexes
+            | Self::FiredAlerts
             | Self::JobStatus(_)
             | Self::JobResultsV1(_)
             | Self::JobResultsV2(_) => Method::Get,
@@ -199,6 +202,7 @@ impl fmt::Display for Route {
             Self::ServerInfo => f.write_str("/services/server/info"),
             Self::CurrentContext => f.write_str("/services/authentication/current-context"),
             Self::Indexes => f.write_str("/services/data/indexes"),
+            Self::FiredAlerts => f.write_str("/servicesNS/-/-/alerts/fired_alerts/-"),
             Self::JobCreate => f.write_str("/services/search/jobs"),
             Self::JobStatus(sid) | Self::JobDelete(sid) => {
                 write!(f, "/services/search/jobs/{sid}")
@@ -244,6 +248,7 @@ mod tests {
                 "/services/authentication/current-context",
             ),
             (Route::Indexes, "/services/data/indexes"),
+            (Route::FiredAlerts, "/servicesNS/-/-/alerts/fired_alerts/-"),
             (Route::JobCreate, "/services/search/jobs"),
             (Route::JobStatus(s.clone()), "/services/search/jobs/1757.1"),
             (
@@ -271,6 +276,7 @@ mod tests {
             Route::ServerInfo,
             Route::CurrentContext,
             Route::Indexes,
+            Route::FiredAlerts,
             Route::JobStatus(s.clone()),
             Route::JobResultsV1(s.clone()),
             Route::JobResultsV2(s),
@@ -297,6 +303,7 @@ mod tests {
             Route::ServerInfo,
             Route::CurrentContext,
             Route::Indexes,
+            Route::FiredAlerts,
             Route::JobCreate,
         ] {
             assert_eq!(fixed.absence(), Absence::NotManagementApi, "{fixed}");

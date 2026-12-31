@@ -10,7 +10,7 @@ Two workspace members:
 | crate | what it is |
 |---|---|
 | `holofote` | the library — a transport seam, a closed route enum, a typed SPL AST with exactly one renderer, a results route derived from the server version, shikumi config, and an outcome sum. No rmcp dependency. |
-| `holofote-mcp` | the stdio MCP server (rmcp) — three tools over one target, or over several targets addressed by label. |
+| `holofote-mcp` | the stdio MCP server (rmcp) — four tools over one target, or over several targets addressed by label. |
 
 ## The four outcomes
 
@@ -61,6 +61,18 @@ Trailing newlines are trimmed and the contents are held only in
 the buffers handed to the HTTP stack are wiped when it releases them.
 Logging goes to stderr only; stdout is the MCP transport.
 
+## One question, no server
+
+A program that is no MCP client asks one question and reads one JSON answer:
+
+```
+holofote-mcp --target <JSON> --ask <whoami|indexes|fired-alerts|search> [--with <JSON>]
+```
+
+`--with` is the object the MCP tool takes. The answer on stdout is the tool's own,
+outcome included. Exit 0 means `found` or `empty`, 3 means `refused` or `blind`, 2
+means the question could not be read.
+
 ## Several targets
 
 Each `--target` is one JSON object carrying what the single-target flags carry,
@@ -97,6 +109,7 @@ single-target form the schemas are what they always were — no `target` — and
 |---|---|---|
 | `splunk_whoami` | `{target}` with `--target`, else `{}` | `label, host, version, build, server_name, username, roles, tls_posture, results_route` — the cheap reachability + credential probe |
 | `splunk_indexes` | `{target, limit?}` / `{limit?}` | `indexes: [{name, total_event_count?, min_time?, max_time?}], total, truncated` |
+| `splunk_fired_alerts` | `{target, limit?}` / `{limit?}` | `alerts: [{name, severity?, trigger_time?, triggered_alerts?, sid?}], total, truncated`: the triggered alerts that have not expired |
 | `splunk_search` | `{target, index, terms?, earliest, latest?, limit, fields?, stats_count_by?, sort?}` | `spl, sid, result_count, fields, rows, truncated, finalized, messages?` |
 
 `splunk_search` renders exactly one shape:

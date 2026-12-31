@@ -26,11 +26,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
+use crate::alerts::{AlertRunList, Condition, Rule, Run, joined};
 use crate::auth::{AuthHeader, Credential, CredentialError, Scheme, SessionKey, read_secret};
 use crate::config::HolofoteConfig;
 use crate::outcome::{Blindness, Failure, Outcome, Refusal};
 use crate::route::{Absence, ResultsRoute, Route, Sid};
-use crate::spl::{Search, SearchRequest};
+use crate::spl::{Search, SearchRequest, TimeSpec};
 use crate::tls::TlsPosture;
 use crate::transport::{HttpRequest, HttpResponse, Transport, TransportError};
 use crate::version::ServerVersion;
@@ -174,10 +175,22 @@ struct Feed<C> {
     paging: Option<Paging>,
 }
 
+impl<C> Feed<C> {
+    fn is_cut(&self) -> bool {
+        self.paging
+            .as_ref()
+            .is_some_and(|p| p.total > u64::try_from(self.entry.len()).unwrap_or(u64::MAX))
+    }
+}
+
 #[derive(Deserialize)]
 struct Entry<C> {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    published: Option<String>,
+    #[serde(default)]
+    updated: Option<String>,
     content: C,
 }
 
@@ -224,6 +237,141 @@ impl Loose {
             Self::Text(t) => t.parse().ok(),
         }
     }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Num(n) => n.to_string(),
+            Self::Text(t) => t,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(untagged)]
+enum Flag {
+    Bool(bool),
+    Num(u64),
+    Text(String),
+    #[default]
+    Absent,
+}
+
+impl Flag {
+    fn is_on(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Num(n) => *n != 0,
+            Self::Text(t) => matches!(t.as_str(), "1" | "true"),
+            Self::Absent => false,
+        }
+    }
+}
+
+const ALERT_ENTRIES_MOST: u32 = 1000;
+
+const SAVED_SEARCH_FIELDS: [&str; 8] = [
+    "actions",
+    "disabled",
+    "is_scheduled",
+    "alert_type",
+    "alert_comparator",
+    "alert_threshold",
+    "alert.severity",
+    "dispatch.earliest_time",
+];
+
+const JOB_FIELDS: [&str; 5] = [
+    "label",
+    "isSavedSearch",
+    "isRealTimeSearch",
+    "dispatchState",
+    "resultCount",
+];
+
+#[derive(Deserialize)]
+struct SavedSearchContent {
+    #[serde(default)]
+    actions: Option<String>,
+    #[serde(default)]
+    disabled: Flag,
+    #[serde(default)]
+    is_scheduled: Flag,
+    #[serde(default)]
+    alert_type: Option<String>,
+    #[serde(default)]
+    alert_comparator: Option<String>,
+    #[serde(default)]
+    alert_threshold: Option<Loose>,
+    #[serde(rename = "alert.severity", default)]
+    severity: Option<Loose>,
+    #[serde(rename = "dispatch.earliest_time", default)]
+    earliest: Option<String>,
+}
+
+impl SavedSearchContent {
+    fn into_rule(self, name: String) -> Option<Rule> {
+        let actions: Vec<String> = self
+            .actions
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if actions.is_empty() || self.disabled.is_on() || !self.is_scheduled.is_on() {
+            return None;
+        }
+        Some(Rule {
+            name,
+            severity: self.severity.as_ref().and_then(Loose::as_u64),
+            actions,
+            realtime: self.earliest.is_some_and(|t| t.starts_with("rt")),
+            condition: Condition::parse(
+                self.alert_type.as_deref().unwrap_or_default(),
+                self.alert_comparator.as_deref().unwrap_or_default(),
+                &self
+                    .alert_threshold
+                    .map(Loose::into_text)
+                    .unwrap_or_default(),
+            ),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct RunContent {
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(rename = "isSavedSearch", default)]
+    saved: Flag,
+    #[serde(rename = "isRealTimeSearch", default)]
+    realtime: Flag,
+    #[serde(rename = "dispatchState", default)]
+    state: String,
+    #[serde(rename = "resultCount", default)]
+    result_count: Option<Loose>,
+}
+
+fn epoch(stamp: Option<String>) -> Option<u64> {
+    match TimeSpec::try_from(stamp?.as_str()) {
+        Ok(TimeSpec::Absolute(at)) => Some(at),
+        _ => None,
+    }
+}
+
+fn into_run(entry: Entry<RunContent>) -> Option<Run> {
+    let job = entry.content;
+    if !job.saved.is_on() {
+        return None;
+    }
+    Some(Run {
+        label: job.label?,
+        done: job.state == "DONE",
+        realtime: job.realtime.is_on(),
+        count: job.result_count.as_ref().and_then(Loose::as_u64)?,
+        started: epoch(entry.published),
+        updated: epoch(entry.updated),
+    })
 }
 
 #[derive(Deserialize)]
@@ -488,6 +636,49 @@ impl<T: Transport> SplunkClient<T> {
             total,
             truncated: total > returned,
         })
+    }
+
+    pub async fn alert_runs(&self) -> Outcome<AlertRunList> {
+        match self.alert_runs_inner().await {
+            Ok(list) if list.alerts.is_empty() => {
+                let mut of = String::new();
+                let _ = write!(of, "scheduled alerts on {}", self.identity.host);
+                Outcome::Empty { of }
+            }
+            Ok(list) => Outcome::Found(list),
+            Err(f) => f.into(),
+        }
+    }
+
+    async fn alert_runs_inner(&self) -> Result<AlertRunList, Failure> {
+        let rules: Feed<SavedSearchContent> = self
+            .listed(Route::SavedSearches, &SAVED_SEARCH_FIELDS)
+            .await?;
+        let jobs: Feed<RunContent> = self.listed(Route::Jobs, &JOB_FIELDS).await?;
+        let truncated = rules.is_cut() || jobs.is_cut();
+        let runs: Vec<Run> = jobs.entry.into_iter().filter_map(into_run).collect();
+        let rules = rules
+            .entry
+            .into_iter()
+            .filter_map(|e| e.content.into_rule(e.name))
+            .collect();
+        Ok(AlertRunList {
+            alerts: joined(rules, &runs),
+            truncated,
+        })
+    }
+
+    async fn listed<C: DeserializeOwned>(
+        &self,
+        route: Route,
+        fields: &[&str],
+    ) -> Result<Feed<C>, Failure> {
+        let req = fields.iter().fold(
+            json_query(route.clone()).query("count", ALERT_ENTRIES_MOST),
+            |req, field| req.query("f", field),
+        );
+        let resp = self.call(req).await?;
+        self.parse(&route, &resp.body)
     }
 
     /// Validate `req` against the configured cap, then run it. A request
@@ -1612,6 +1803,86 @@ mod tests {
             Some("2")
         );
         assert!(empty(c.fired_alerts(None).await).contains("triggered alerts"));
+    }
+
+    // ── alert runs ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn an_alert_run_joins_its_rule_with_its_kept_jobs() {
+        let files = password_files("observer", "s3cret");
+        let rule = |name: &str, more: Value| {
+            let mut content = json!({
+                "actions": "pager, chat", "disabled": false, "is_scheduled": true,
+                "alert_type": "number of events", "alert_comparator": "greater than",
+                "alert_threshold": "120", "alert.severity": 5, "dispatch.earliest_time": "rt-2m"
+            });
+            content
+                .as_object_mut()
+                .expect("object")
+                .extend(more.as_object().expect("object").clone());
+            json!({ "name": name, "content": content })
+        };
+        let job = |label: &str, count: Value, live: bool, updated: &str| {
+            json!({
+                "name": "search index=a", "published": "2026-12-31T12:00:00.000+00:00", "updated": updated,
+                "content": { "label": label, "isSavedSearch": true, "isRealTimeSearch": live, "dispatchState": "DONE", "resultCount": count }
+            })
+        };
+        let mock = MockTransport::new()
+            .reply_json(&Route::Login, vec![login_ok("K")])
+            .reply_json(
+                &Route::SavedSearches,
+                vec![
+                    (
+                        200,
+                        json!({ "entry": [
+                            rule("errors high", json!({})),
+                            rule("report", json!({ "actions": "" })),
+                            rule("off", json!({ "disabled": "1" })),
+                            rule("by hand", json!({ "is_scheduled": 0 })),
+                        ], "paging": { "total": 4 } }),
+                    ),
+                    (200, json!({ "entry": [], "paging": { "total": 0 } })),
+                ],
+            )
+            .reply_json(
+                &Route::Jobs,
+                vec![
+                    (
+                        200,
+                        json!({ "entry": [
+                            job("errors high", json!(0), true, "2026-12-31T14:00:00.000+00:00"),
+                            job("errors high", json!("152"), false, "2026-12-31T13:00:00.250+01:00"),
+                            job("errors high", json!(119), false, "2026-12-31T12:30:00.000+00:00"),
+                        ], "paging": { "total": 9 } }),
+                    ),
+                    (200, json!({ "entry": [], "paging": { "total": 0 } })),
+                ],
+            );
+        let c = client(mock, files.credential, fast_config());
+
+        let list = found(c.alert_runs().await);
+        assert!(list.truncated);
+        assert_eq!(list.alerts.len(), 1);
+        let a = &list.alerts[0];
+        assert_eq!(a.name, "errors high");
+        assert_eq!(a.severity, Some(5));
+        assert_eq!(a.actions, ["pager", "chat"]);
+        assert!(a.realtime && a.judged);
+        assert_eq!(a.condition.to_string(), "number of events greater than 120");
+        assert_eq!(
+            (a.tripped_at, a.tripped_count),
+            (Some(1_798_718_400), Some(152))
+        );
+        assert_eq!(
+            (a.last_run_at, a.last_count),
+            (Some(1_798_720_200), Some(119))
+        );
+        assert_eq!(
+            query_value(&c.transport.calls_to(&Route::Jobs)[0], "count"),
+            Some("1000")
+        );
+        assert!(empty(c.alert_runs().await).contains("scheduled alerts"));
     }
 
     // ── indexes ───────────────────────────────────────────────────────

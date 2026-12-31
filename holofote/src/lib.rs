@@ -4,10 +4,10 @@
 //! # What it is
 //!
 //! An **observe-only** client over Splunk's management API (port 8089):
-//! who am I, which indexes can I see, which alerts have fired, run one
-//! bounded search. Four questions, and the type system is arranged so another
-//! kind — a write — has nowhere to go: [`route::Route`] is a closed enum with no mutating arm,
-//! so a call that would change Splunk state is `E0599`, not a runtime
+//! who am I, which indexes can I see, which alerts have fired, when each alert
+//! last ran and last tripped, run one bounded search. Five questions, and the
+//! type system is arranged so another kind — a write — has nowhere to go:
+//! [`route::Route`] is a closed enum with no mutating arm, so a call that would change Splunk state is `E0599`, not a runtime
 //! refusal.
 //!
 //! # The shape
@@ -42,6 +42,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alerts;
 pub mod auth;
 pub mod client;
 pub mod config;
@@ -53,6 +54,7 @@ pub mod tls;
 pub mod transport;
 pub mod version;
 
+pub use alerts::{AlertRun, AlertRunList, Comparison, Condition};
 pub use auth::{Credential, LEGAL_CREDENTIAL_FORMS};
 pub use client::{
     FiredAlert, FiredAlertList, Identity, IndexList, IndexSummary, SearchHits, SplunkClient, WhoAmI,

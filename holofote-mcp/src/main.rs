@@ -1,6 +1,6 @@
 //! holofote-mcp — the observe-only Splunk MCP server, on stdio.
 //!
-//! Four tools over one target or several (each its own host, TLS posture
+//! Five tools over one target or several (each its own host, TLS posture
 //! and credential, addressed by label), and every answer is one of kotae's
 //! four outcomes. This binary owns the **wire** and nothing else:
 //! argv, the transport, the runtime, the MCP framing. Every decision about
@@ -40,6 +40,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
+use holofote::alerts::AlertRunList;
 use holofote::client::{FiredAlertList, IndexList, SearchHits, WhoAmI};
 use holofote::outcome::{Failure, Refusal};
 use holofote::tls::TlsPostureError;
@@ -57,10 +58,10 @@ use serde_json::Value;
 
 /// The instructions every client receives — the four outcomes, and the one
 /// reading an agent most often gets wrong.
-const INSTRUCTIONS: &str = "holofote — an observe-only Splunk client. Four tools: `splunk_whoami` (the cheap \
+const INSTRUCTIONS: &str = "holofote — an observe-only Splunk client. Five tools: `splunk_whoami` (the cheap \
 reachability + credential probe: version, build, roles, TLS posture, which results route the \
 server version selects), `splunk_indexes` (the indexes this credential can see), `splunk_fired_alerts` (the triggered \
-alerts that have not expired), and \
+alerts that have not expired), `splunk_alert_runs` (when each scheduled alert last ran and last tripped), and \
 `splunk_search` (one bounded search: an index, typed terms, a REQUIRED earliest bound, a \
 REQUIRED result limit). There is no tool that writes; the client has no mutating method. \
 Every answer carries an `outcome` discriminant and it is one of exactly four: `found` (here it \
@@ -177,6 +178,7 @@ struct Cli {
     #[arg(
         long,
         value_name = "JSON",
+        value_parser = <Value as std::str::FromStr>::from_str,
         requires = "ask",
         default_value = "{}",
         help = "The arguments of --ask, the same object the MCP tool takes"
@@ -189,6 +191,7 @@ enum Ask {
     Whoami,
     Indexes,
     FiredAlerts,
+    AlertRuns,
     Search,
 }
 
@@ -502,6 +505,13 @@ struct FiredAlertsInput {
     limit: Option<u32>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct AlertRunsInput {
+    #[serde(default)]
+    #[schemars(description = TARGET_DESCRIPTION)]
+    target: Option<String>,
+}
+
 /// One search term. With `field` it is a fielded comparison; without, a
 /// free-text phrase. The value is always quoted by the renderer, so a `|`
 /// or a quote inside it is a literal, never a pipeline stage.
@@ -692,6 +702,10 @@ impl HolofoteMcp {
                 self.splunk_fired_alerts(Parameters(serde_json::from_value(with)?))
                     .await
             }
+            Ask::AlertRuns => {
+                self.splunk_alert_runs(Parameters(serde_json::from_value(with)?))
+                    .await
+            }
             Ask::Search => {
                 self.splunk_search(Parameters(serde_json::from_value(with)?))
                     .await
@@ -735,6 +749,19 @@ impl HolofoteMcp {
     ) -> CallToolResult {
         match self.pick(input.target.as_deref()) {
             Ok(client) => answer::<FiredAlertList>(client.fired_alerts(input.limit).await),
+            Err(refusal) => refusal,
+        }
+    }
+
+    #[tool(
+        description = "Every enabled scheduled alert of this Splunk host that has an action, with its severity (1 debug, 2 info, 3 warn, 4 error, 5 severe, 6 fatal), its condition, when it last ran and with how many results, and when a kept run last met the condition (`tripped_at`, Unix seconds). It reads real-time alerts too: Splunk keeps a copy of the job when one trips, so for them `last_run_at` is the latest kept copy. `judged` false means the condition cannot be decided from a result count: conclude nothing from its missing `tripped_at`. Splunk drops old runs, so a missing time is `none kept`, never `never`."
+    )]
+    async fn splunk_alert_runs(
+        &self,
+        Parameters(input): Parameters<AlertRunsInput>,
+    ) -> CallToolResult {
+        match self.pick(input.target.as_deref()) {
+            Ok(client) => answer::<AlertRunList>(client.alert_runs().await),
             Err(refusal) => refusal,
         }
     }
@@ -1144,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn the_server_advertises_exactly_the_four_observe_tools() {
+    fn the_server_advertises_exactly_the_five_observe_tools() {
         let router = HolofoteMcp::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -1155,6 +1182,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "splunk_alert_runs",
                 "splunk_fired_alerts",
                 "splunk_indexes",
                 "splunk_search",
@@ -1560,7 +1588,7 @@ mod tests {
             .server()
             .expect("builds");
         let tools = server.tool_router.list_all();
-        assert_eq!(tools.len(), 4, "still exactly four tools");
+        assert_eq!(tools.len(), 5, "still exactly five tools");
         for tool in &tools {
             assert!(
                 required_of(tool).contains(&"target".to_owned()),

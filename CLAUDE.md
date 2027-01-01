@@ -11,9 +11,9 @@ skip-continuous-convergence: pure-binary-no-cluster-runtime
 skip-platform-mediated: pure-binary-no-cluster-runtime
 
 One-sentence purpose: ask a Splunk host five observe-only questions — who am I,
-which indexes can I see, which alerts have fired, when each alert last ran and last
-tripped, run one bounded search — and answer each with one of
-kotae's four outcomes, so a host behind a down VPN is never read as an empty index.
+which indexes can I see, which alerts fired, when each last ran, one bounded
+search — and answer each with one of kotae's four outcomes, so a host behind a
+down VPN is never read as an empty index.
 One process can serve several hosts (`--target`, repeated), each addressed by label.
 
 ## Public and generic — no estate identifiers
